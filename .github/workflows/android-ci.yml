@@ -39,7 +39,7 @@ jobs:
         uses: gradle/actions/wrapper-validation@v4
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
 
       - name: Install required Android SDK packages
         run: |
