@@ -10,6 +10,7 @@ import com.example.data.repository.RelayRepository
 import com.example.notifications.RelayNotificationHelper
 import com.example.security.DeviceIdentityManager
 import com.example.transport.OfflineTransportCoordinator
+import com.google.firebase.FirebaseApp
 import com.google.firebase.firestore.FirebaseFirestore
 
 class RelayAppContainer(context: Context) {
@@ -42,6 +43,10 @@ class RelayAppContainer(context: Context) {
         transport = transport,
         getDisplayName = { latestSettings.displayName.ifBlank { identity.defaultDeviceName } },
     )
+
+    val isFirebaseConfigured: Boolean by lazy {
+        FirebaseApp.getApps(appContext).isNotEmpty()
+    }
 
     val onlineRepository: OnlineMessagingRepository by lazy {
         val dbId = appContext.getString(R.string.firestore_database_id)

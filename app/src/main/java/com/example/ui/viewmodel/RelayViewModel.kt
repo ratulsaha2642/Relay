@@ -69,7 +69,11 @@ class RelayViewModel(
     private val repo = container.repository
     private val transport = container.transport
     private val prefs = container.preferences
-    private val auth: FirebaseAuth = Firebase.auth
+    private val auth: FirebaseAuth? = if (container.isFirebaseConfigured) {
+        runCatching { Firebase.auth }.getOrNull()
+    } else {
+        null
+    }
 
     private val _backStack = MutableStateFlow<List<RelayScreen>>(listOf(RelayScreen.Chats))
     val currentScreen: StateFlow<RelayScreen> = _backStack
@@ -88,7 +92,7 @@ class RelayViewModel(
     private val _snackbarMessage = MutableSharedFlow<String>(extraBufferCapacity = 12)
     val snackbarMessage = _snackbarMessage.asSharedFlow()
 
-    private val _currentUser = MutableStateFlow<FirebaseUser?>(auth.currentUser)
+    private val _currentUser = MutableStateFlow<FirebaseUser?>(auth?.currentUser)
     val currentUser: StateFlow<FirebaseUser?> = _currentUser.asStateFlow()
 
     private val _onlineSyncState = MutableStateFlow<OnlineSyncState>(OnlineSyncState.SignedOut)
@@ -177,7 +181,7 @@ class RelayViewModel(
     }
 
     init {
-        auth.addAuthStateListener(authListener)
+        auth?.addAuthStateListener(authListener)
 
         viewModelScope.launch {
             settings.collect { s ->
@@ -597,7 +601,7 @@ class RelayViewModel(
     }
 
     fun onGoogleSignedIn() {
-        val user = auth.currentUser ?: return
+        val user = auth?.currentUser ?: return
         _currentUser.value = user
         viewModelScope.launch {
             container.onlineRepository.upsertUserProfile(
@@ -662,7 +666,7 @@ class RelayViewModel(
 
     override fun onCleared() {
         super.onCleared()
-        auth.removeAuthStateListener(authListener)
+        auth?.removeAuthStateListener(authListener)
         stopOnlineObservers()
         transport.stopAll()
     }
