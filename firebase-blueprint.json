@@ -1,0 +1,69 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private authenticated user profile for Relay online messaging.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID of the owner." },
+        "displayName": { "type": "string", "description": "User display name (1..60 chars)." },
+        "email": { "type": "string", "description": "Optional owner email (PII, owner-read only)." },
+        "statusText": { "type": "string", "description": "Short availability status (0..120 chars)." },
+        "publicKeyFingerprint": { "type": "string", "description": "SHA-256 hex fingerprint of device public key." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "displayName", "createdAt", "updatedAt"]
+    },
+    "OnlineConversation": {
+      "title": "OnlineConversation",
+      "description": "Cloud-synced private or group conversation.",
+      "type": "object",
+      "properties": {
+        "createdBy": { "type": "string", "description": "UID of conversation creator." },
+        "memberUids": { "type": "array", "description": "Bounded list of member UIDs (1..50)." },
+        "title": { "type": "string", "description": "Display title of the conversation (1..80 chars)." },
+        "groupChat": { "type": "boolean", "description": "True if this is a group conversation." },
+        "description": { "type": "string", "description": "Optional group description (0..300 chars)." },
+        "lastMessagePreview": { "type": "string", "description": "Short preview of the latest message (0..200 chars)." },
+        "lastMessageAt": { "type": "string", "format": "date-time", "description": "Server timestamp of latest message." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on last update." }
+      },
+      "required": ["createdBy", "memberUids", "title", "groupChat", "createdAt", "updatedAt"]
+    },
+    "OnlineMessage": {
+      "title": "OnlineMessage",
+      "description": "Individual message inside an online conversation.",
+      "type": "object",
+      "properties": {
+        "senderId": { "type": "string", "description": "UID of sender." },
+        "senderName": { "type": "string", "description": "Display name of sender (1..60 chars)." },
+        "content": { "type": "string", "description": "Message text or encrypted ciphertext payload (1..4000 chars)." },
+        "messageType": { "type": "string", "enum": ["TEXT", "VOICE", "IMAGE", "FILE", "ANNOUNCEMENT"], "description": "Message payload kind." },
+        "encrypted": { "type": "boolean", "description": "True when end-to-end encrypted." },
+        "replyPreview": { "type": "string", "description": "Optional short snippet of replied message." },
+        "edited": { "type": "boolean", "description": "True if edited after sending." },
+        "deleted": { "type": "boolean", "description": "True if deleted by sender." },
+        "memberUids": { "type": "array", "description": "Denormalized member UIDs (1..50) matching parent conversation." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update." }
+      },
+      "required": ["senderId", "senderName", "content", "messageType", "encrypted", "edited", "deleted", "memberUids", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Owner-only user profile documents."
+    },
+    "/conversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/OnlineConversation" },
+      "description": "Online conversations scoped by memberUids."
+    },
+    "/conversations/{conversationId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/OnlineMessage" },
+      "description": "Messages inside an online conversation, guarded by denormalized memberUids."
+    }
+  }
+}

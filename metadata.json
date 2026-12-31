@@ -1,0 +1,6 @@
+{
+  "name": "Relay",
+  "description": "Universal messenger with offline Wi-Fi Direct chat, walkie-talkie, local rooms, Emergency Broadcast, and AirDrop-style Quick Share.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

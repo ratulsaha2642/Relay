@@ -1,0 +1,301 @@
+name: Android Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-alpha.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-beta.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-rc.[0-9]+'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Existing Git tag to build and release (e.g., v1.0.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-release-${{ github.event.inputs.release_tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  JAVA_VERSION: '21'
+  COMPILE_SDK_PACKAGE: 'platforms;android-37.0'
+  BUILD_TOOLS_PACKAGE: 'build-tools;37.0.0'
+  BUILD_TOOLS_DIR: '37.0.0'
+
+jobs:
+  build-and-verify:
+    name: Build, Sign & Verify Release APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version_name: ${{ steps.meta.outputs.version_name }}
+      version_code: ${{ steps.meta.outputs.version_code }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      apk_filename: ${{ steps.package.outputs.apk_filename }}
+      aab_filename: ${{ steps.package.outputs.aab_filename }}
+
+    steps:
+      - name: Determine release tag
+        id: resolve
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.release_tag }}"
+          else
+            TAG="${{ github.ref_name }}"
+          fi
+          if ! [[ "${TAG}" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?(-(alpha|beta|rc)\.[0-9]+)?$ ]]; then
+            echo "::error::Tag '${TAG}' does not match supported format (e.g. v1.0, v1.0.0, v1.1.0-beta.1, v1.1.0-rc.1)."
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Check out exact tagged commit
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ steps.resolve.outputs.tag }}
+
+      - name: Validate tag against app version and detect prerelease
+        id: meta
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.resolve.outputs.tag }}"
+          TAG_VER="${TAG#v}"
+          TAG_BASE="${TAG_VER%%-*}"
+
+          VERSION_NAME=$(grep -oE 'versionName\s*=\s*"[^"]+"' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)"/\1/')
+          VERSION_CODE=$(grep -oE 'versionCode\s*=\s*[0-9]+' app/build.gradle.kts | head -n1 | grep -oE '[0-9]+')
+
+          if [ -z "${VERSION_NAME}" ] || [ -z "${VERSION_CODE}" ]; then
+            echo "::error::Could not read versionName/versionCode from app/build.gradle.kts."
+            exit 1
+          fi
+
+          # Normalize two-part version (e.g. 1.0 -> 1.0.0) when comparing against three-part SemVer tags.
+          APP_NORM="${VERSION_NAME}"
+          if [[ "${APP_NORM}" =~ ^[0-9]+\.[0-9]+$ ]]; then
+            APP_NORM="${APP_NORM}.0"
+          fi
+          TAG_NORM="${TAG_BASE}"
+          if [[ "${TAG_NORM}" =~ ^[0-9]+\.[0-9]+$ ]]; then
+            TAG_NORM="${TAG_NORM}.0"
+          fi
+
+          if [ "${TAG_BASE}" != "${VERSION_NAME}" ] && [ "${TAG_NORM}" != "${APP_NORM}" ]; then
+            echo "::error::Git tag '${TAG}' does not match app versionName '${VERSION_NAME}' in app/build.gradle.kts."
+            exit 1
+          fi
+
+          IS_PRERELEASE="false"
+          if [[ "${TAG_VER}" =~ -(alpha|beta|rc)\.[0-9]+$ ]]; then
+            IS_PRERELEASE="true"
+          fi
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "Verified ${TAG} matches versionName=${VERSION_NAME} (code=${VERSION_CODE}, prerelease=${IS_PRERELEASE})"
+
+      - name: Verify required signing secrets are configured
+        env:
+          HAS_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+          HAS_STORE_PASS: ${{ secrets.ANDROID_STORE_PASSWORD != '' }}
+          HAS_KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD != '' }}
+          OPT_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          MISSING=()
+          [ "${HAS_KEYSTORE}" = "true" ] || MISSING+=("ANDROID_KEYSTORE_BASE64")
+          [ "${HAS_STORE_PASS}" = "true" ] || MISSING+=("ANDROID_STORE_PASSWORD")
+          [ "${HAS_KEY_PASS}" = "true" ] || MISSING+=("ANDROID_KEY_PASSWORD")
+          if [ "${#MISSING[@]}" -gt 0 ]; then
+            echo "::error::Cannot publish an official release without production signing secrets. Missing: ${MISSING[*]}. See GITHUB_WORKFLOW.md for setup instructions."
+            exit 1
+          fi
+          if [ -n "${OPT_KEY_ALIAS}" ] && [ "${OPT_KEY_ALIAS}" != "upload" ]; then
+            echo "::error::app/build.gradle.kts signingConfigs.release uses keyAlias='upload'. Set ANDROID_KEY_ALIAS to 'upload' or update the keystore alias."
+            exit 1
+          fi
+
+      - name: Set up JDK ${{ env.JAVA_VERSION }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Validate Gradle Wrapper
+        uses: gradle/actions/wrapper-validation@v4
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install required Android SDK packages
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "${COMPILE_SDK_PACKAGE}" "${BUILD_TOOLS_PACKAGE}"
+
+      - name: Set up Gradle (with caching)
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Ensure Gradle wrapper is executable
+        run: chmod +x ./gradlew
+
+      - name: Decode release keystore into runner temp directory
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          KEYSTORE_FILE="${RUNNER_TEMP}/release.jks"
+          printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${KEYSTORE_FILE}"
+          chmod 600 "${KEYSTORE_FILE}"
+          if [ ! -s "${KEYSTORE_FILE}" ]; then
+            echo "::error::Decoded release keystore is empty."
+            exit 1
+          fi
+
+      - name: Run unit and Robolectric tests
+        run: ./gradlew :app:testDebugUnitTest --stacktrace
+
+      - name: Build signed release APK and AAB
+        env:
+          KEYSTORE_PATH: ${{ runner.temp }}/release.jks
+          STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: ./gradlew :app:assembleRelease :app:bundleRelease --stacktrace
+
+      - name: Verify APK integrity, signature, and generate SHA-256 checksums
+        id: package
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          SRC_APK="app/build/outputs/apk/release/app-release.apk"
+          SRC_AAB="app/build/outputs/bundle/release/app-release.aab"
+          APKSIGNER="${ANDROID_HOME}/build-tools/${BUILD_TOOLS_DIR}/apksigner"
+
+          if [ ! -s "${SRC_APK}" ]; then
+            echo "::error::Release APK missing or empty at ${SRC_APK}"
+            exit 1
+          fi
+
+          "${APKSIGNER}" verify --verbose --print-certs "${SRC_APK}"
+
+          DIST_DIR="release-dist"
+          mkdir -p "${DIST_DIR}"
+          APK_NAME="Relay-${TAG}.apk"
+          AAB_NAME="Relay-${TAG}.aab"
+          cp "${SRC_APK}" "${DIST_DIR}/${APK_NAME}"
+          if [ -s "${SRC_AAB}" ]; then
+            cp "${SRC_AAB}" "${DIST_DIR}/${AAB_NAME}"
+          else
+            AAB_NAME=""
+          fi
+
+          (
+            cd "${DIST_DIR}"
+            if [ -n "${AAB_NAME}" ]; then
+              sha256sum "${APK_NAME}" "${AAB_NAME}" > SHA256SUMS.txt
+            else
+              sha256sum "${APK_NAME}" > SHA256SUMS.txt
+            fi
+          )
+
+          ls -lh "${DIST_DIR}"
+          cat "${DIST_DIR}/SHA256SUMS.txt"
+          echo "apk_filename=${APK_NAME}" >> "$GITHUB_OUTPUT"
+          echo "aab_filename=${AAB_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload verified release bundle for publishing job
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-${{ steps.meta.outputs.tag }}
+          path: release-dist/
+          retention-days: 3
+          if-no-files-found: error
+
+      - name: Clean up temporary keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/release.jks" debug.keystore
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-and-verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download verified release assets
+        uses: actions/download-artifact@v4
+        with:
+          name: release-assets-${{ needs.build-and-verify.outputs.tag }}
+          path: release-dist
+
+      - name: Guard against overwriting an existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build-and-verify.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" --repo "${{ github.repository }}" > /dev/null 2>&1; then
+            echo "::error::GitHub Release '${TAG}' already exists. Refusing to overwrite an existing release."
+            exit 1
+          fi
+
+      - name: Compose release body
+        id: notes
+        run: |
+          set -euo pipefail
+          PUB_DATE="$(date -u '+%Y-%m-%d')"
+          TAG="${{ needs.build-and-verify.outputs.tag }}"
+          VER_NAME="${{ needs.build-and-verify.outputs.version_name }}"
+          VER_CODE="${{ needs.build-and-verify.outputs.version_code }}"
+          APK_FILE="${{ needs.build-and-verify.outputs.apk_filename }}"
+          TYPE_LABEL="Stable Release"
+          if [ "${{ needs.build-and-verify.outputs.is_prerelease }}" = "true" ]; then
+            TYPE_LABEL="Pre-release"
+          fi
+          cat > release_body.md <<EOF
+          ## Relay ${TAG} (${TYPE_LABEL})
+
+          - **Version Name:** \`${VER_NAME}\`
+          - **Version Code:** \`${VER_CODE}\`
+          - **Release Date:** ${PUB_DATE} (UTC)
+          - **Compatibility:** Android 7.0+ (API 24–37)
+
+          ### Installation
+          1. Download \`${APK_FILE}\` from the **Assets** section below.
+          2. Verify the download against \`SHA256SUMS.txt\` if desired:
+             \`\`\`bash
+             sha256sum -c SHA256SUMS.txt
+             \`\`\`
+          3. Open the APK on your Android device and allow installation from your browser/files app if prompted.
+
+          ### Checksums
+          \`\`\`
+          $(cat release-dist/SHA256SUMS.txt)
+          \`\`\`
+          EOF
+
+      - name: Create GitHub Release with APK and checksums
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.build-and-verify.outputs.tag }}
+          name: Relay ${{ needs.build-and-verify.outputs.tag }}
+          body_path: release_body.md
+          generate_release_notes: true
+          prerelease: ${{ needs.build-and-verify.outputs.is_prerelease == 'true' }}
+          draft: false
+          fail_on_unmatched_files: true
+          files: |
+            release-dist/${{ needs.build-and-verify.outputs.apk_filename }}
+            release-dist/SHA256SUMS.txt
+            release-dist/*.aab
