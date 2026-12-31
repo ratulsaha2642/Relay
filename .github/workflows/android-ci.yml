@@ -35,7 +35,28 @@ jobs:
           distribution: temurin
           java-version: ${{ env.JAVA_VERSION }}
 
+      - name: Check Gradle Wrapper jar and read pinned version
+        id: gradle_meta
+        run: |
+          set -euo pipefail
+          VERSION=$(grep -oE 'gradle-[0-9]+\.[0-9]+(\.[0-9]+)?' gradle/wrapper/gradle-wrapper.properties | head -n1 | sed 's/^gradle-//')
+          if [ -z "${VERSION}" ]; then
+            echo "::error::Could not determine Gradle version from gradle/wrapper/gradle-wrapper.properties"
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          if [ -f gradle/wrapper/gradle-wrapper.jar ]; then
+            echo "has_jar=true" >> "$GITHUB_OUTPUT"
+            echo "cmd=./gradlew" >> "$GITHUB_OUTPUT"
+            echo "Using repository Gradle Wrapper (v${VERSION})"
+          else
+            echo "has_jar=false" >> "$GITHUB_OUTPUT"
+            echo "cmd=gradle" >> "$GITHUB_OUTPUT"
+            echo "::notice::gradle/wrapper/gradle-wrapper.jar not found; using official Gradle ${VERSION} via setup-gradle."
+          fi
+
       - name: Validate Gradle Wrapper
+        if: steps.gradle_meta.outputs.has_jar == 'true'
         uses: gradle/actions/wrapper-validation@v4
 
       - name: Set up Android SDK
@@ -49,8 +70,11 @@ jobs:
 
       - name: Set up Gradle (with caching)
         uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ steps.gradle_meta.outputs.has_jar == 'true' && 'wrapper' || steps.gradle_meta.outputs.version }}
 
       - name: Ensure Gradle wrapper is executable
+        if: steps.gradle_meta.outputs.has_jar == 'true'
         run: chmod +x ./gradlew
 
       - name: Extract app version from Gradle
@@ -81,13 +105,13 @@ jobs:
           fi
 
       - name: Run unit and Robolectric tests
-        run: ./gradlew :app:testDebugUnitTest --stacktrace
+        run: ${{ steps.gradle_meta.outputs.cmd }} :app:testDebugUnitTest --stacktrace
 
       - name: Compile release Kotlin sources (unsigned check)
-        run: ./gradlew :app:compileReleaseKotlin --stacktrace
+        run: ${{ steps.gradle_meta.outputs.cmd }} :app:compileReleaseKotlin --stacktrace
 
       - name: Build debug APK
-        run: ./gradlew :app:assembleDebug --stacktrace
+        run: ${{ steps.gradle_meta.outputs.cmd }} :app:assembleDebug --stacktrace
 
       - name: Verify and stage debug APK
         id: apk
