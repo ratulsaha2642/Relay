@@ -112,7 +112,6 @@ jobs:
       version_code: ${{ steps.meta.outputs.version_code }}
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
       apk_filename: ${{ steps.package.outputs.apk_filename }}
-      aab_filename: ${{ steps.package.outputs.aab_filename }}
 
     steps:
       - name: Determine release tag
@@ -275,20 +274,19 @@ jobs:
       - name: Run unit and Robolectric tests
         run: ${{ steps.gradle_meta.outputs.cmd }} :app:testDebugUnitTest --stacktrace
 
-      - name: Build signed release APK and AAB
+      - name: Build signed release APK
         env:
           KEYSTORE_PATH: ${{ runner.temp }}/release.jks
           STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: ${{ steps.gradle_meta.outputs.cmd }} :app:assembleRelease :app:bundleRelease --stacktrace
+        run: ${{ steps.gradle_meta.outputs.cmd }} :app:assembleRelease --stacktrace
 
-      - name: Verify APK integrity, signature, and generate SHA-256 checksums
+      - name: Verify APK integrity, signature, and generate SHA-256 checksum
         id: package
         run: |
           set -euo pipefail
           TAG="${{ steps.meta.outputs.tag }}"
           SRC_APK="app/build/outputs/apk/release/app-release.apk"
-          SRC_AAB="app/build/outputs/bundle/release/app-release.aab"
           APKSIGNER="${ANDROID_HOME}/build-tools/${BUILD_TOOLS_DIR}/apksigner"
 
           if [ ! -s "${SRC_APK}" ]; then
@@ -301,27 +299,16 @@ jobs:
           DIST_DIR="release-dist"
           mkdir -p "${DIST_DIR}"
           APK_NAME="Relay-${TAG}.apk"
-          AAB_NAME="Relay-${TAG}.aab"
           cp "${SRC_APK}" "${DIST_DIR}/${APK_NAME}"
-          if [ -s "${SRC_AAB}" ]; then
-            cp "${SRC_AAB}" "${DIST_DIR}/${AAB_NAME}"
-          else
-            AAB_NAME=""
-          fi
 
           (
             cd "${DIST_DIR}"
-            if [ -n "${AAB_NAME}" ]; then
-              sha256sum "${APK_NAME}" "${AAB_NAME}" > SHA256SUMS.txt
-            else
-              sha256sum "${APK_NAME}" > SHA256SUMS.txt
-            fi
+            sha256sum "${APK_NAME}" > SHA256SUMS.txt
           )
 
           ls -lh "${DIST_DIR}"
           cat "${DIST_DIR}/SHA256SUMS.txt"
           echo "apk_filename=${APK_NAME}" >> "$GITHUB_OUTPUT"
-          echo "aab_filename=${AAB_NAME}" >> "$GITHUB_OUTPUT"
 
       - name: Upload verified release bundle for publishing job
         uses: actions/upload-artifact@v4
@@ -413,4 +400,3 @@ jobs:
           files: |
             release-dist/${{ needs.build-and-verify.outputs.apk_filename }}
             release-dist/SHA256SUMS.txt
-            release-dist/*.aab
