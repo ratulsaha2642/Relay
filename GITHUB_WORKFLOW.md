@@ -81,7 +81,20 @@ Artifacts are retained for **14 days** (test reports for **7 days**).
 
 Official GitHub Releases require a **production signing keystore**. The release workflow intentionally refuses to publish an unsigned APK.
 
-### Step 1: Base64-encode your upload keystore
+### Automated Setup (Recommended)
+If you have the [GitHub CLI](https://cli.github.com/) (`gh auth login`) and JDK installed, run the helper script — it verifies/generates your upload keystore outside the repository, confirms alias `upload`, and pipes all four secrets directly to GitHub via stdin:
+
+- **Linux / macOS:**
+  ```bash
+  chmod +x scripts/setup-github-secrets.sh
+  ./scripts/setup-github-secrets.sh <owner>/relay-mesh-messenger
+  ```
+- **Windows (PowerShell):**
+  ```powershell
+  .\scripts\setup-github-secrets.ps1 -Repo "<owner>/relay-mesh-messenger"
+  ```
+
+### Manual Setup — Step 1: Base64-encode your upload keystore
 On Linux / macOS:
 ```bash
 base64 -w 0 my-upload-key.jks > keystore.b64
