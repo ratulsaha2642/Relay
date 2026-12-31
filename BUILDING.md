@@ -20,7 +20,7 @@ This guide explains how to set up a local development environment, run tests, an
 ## Project Configuration Summary
 
 - **Root project name:** `Relay`
-- **Application ID:** `com.aistudio.relaymesh.vqkxzm`
+- **Application ID:** `com.aistudio.relaymesh`
 - **Namespace:** `com.example`
 - **SDK levels:** `minSdk = 24`, `compileSdk = 37`, `targetSdk = 37`
 - **Version:** `versionName = "1.0"`, `versionCode = 1` (defined in `app/build.gradle.kts`)
@@ -32,7 +32,7 @@ This guide explains how to set up a local development environment, run tests, an
 Relay's offline messaging, Walkie-Talkie, Quick Share, and Local Rooms work with **zero Firebase configuration**.
 
 If you want optional Online Cloud Messaging to connect to your own Firebase project:
-1. Create a Firebase project and register Android app package `com.aistudio.relaymesh.vqkxzm` with your SHA-1 / SHA-256 fingerprints.
+1. Create a Firebase project and register Android app package `com.aistudio.relaymesh` with your SHA-1 / SHA-256 fingerprints.
 2. Place your generated `google-services.json` in `app/` (do **not** commit sensitive credentials; restrict API keys in Google Cloud Console to your package name and SHA-1).
 3. If `google-services.json` is missing, Gradle still builds because `gradle.properties` sets `googleServices.missing.passthrough=true` and `app/build.gradle.kts` sets `missingGoogleServicesStrategy = WARN`.
 

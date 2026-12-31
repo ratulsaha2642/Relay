@@ -52,7 +52,7 @@ See [PROTOCOL.md](PROTOCOL.md) for the interoperable local network protocol spec
 
 ## Compatibility
 
-- **Application ID:** `com.aistudio.relaymesh.vqkxzm`
+- **Application ID:** `com.aistudio.relaymesh`
 - **Minimum Android Version:** Android 7.0 (API `24`)
 - **Compile / Target SDK:** API `37`
 - **Current Version:** `1.0` (`versionCode = 1`)
