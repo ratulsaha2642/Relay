@@ -60,6 +60,14 @@ class RelayNotificationHelper(
         }
     }
 
+    private fun postSafely(id: Int, notification: android.app.Notification) {
+        try {
+            NotificationManagerCompat.from(appContext).notify(id, notification)
+        } catch (_: SecurityException) {
+            // Permission may be revoked concurrently on Android 13+.
+        }
+    }
+
     fun showMessage(sender: String, body: String, conversationId: String) {
         if (!canPost()) return
         val notif = NotificationCompat.Builder(appContext, CHANNEL_MESSAGES)
@@ -69,9 +77,7 @@ class RelayNotificationHelper(
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .setAutoCancel(true)
             .build()
-        runCatching {
-            NotificationManagerCompat.from(appContext).notify(conversationId.hashCode(), notif)
-        }
+        postSafely(conversationId.hashCode(), notif)
     }
 
     fun showQuickShare(sender: String, preview: String, shareId: String) {
@@ -83,9 +89,7 @@ class RelayNotificationHelper(
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setAutoCancel(true)
             .build()
-        runCatching {
-            NotificationManagerCompat.from(appContext).notify(shareId.hashCode(), notif)
-        }
+        postSafely(shareId.hashCode(), notif)
     }
 
     fun showEmergencyAlert(sender: String, message: String, alertId: String) {
@@ -98,9 +102,7 @@ class RelayNotificationHelper(
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setAutoCancel(true)
             .build()
-        runCatching {
-            NotificationManagerCompat.from(appContext).notify(alertId.hashCode(), notif)
-        }
+        postSafely(alertId.hashCode(), notif)
     }
 
     companion object {

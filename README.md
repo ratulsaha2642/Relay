@@ -66,8 +66,9 @@ See [PROTOCOL.md](PROTOCOL.md) for the interoperable local network protocol spec
 ├── .github/
 │   ├── ISSUE_TEMPLATE/         # Bug report & feature request forms
 │   ├── workflows/
-│   │   ├── android-ci.yml      # Automated test, compile & debug APK CI
-│   │   └── android-release.yml # Tagged signed APK/AAB & GitHub Release publishing
+│   │   ├── ci.yml              # Validation, lint, tests & debug APK CI
+│   │   ├── release.yml         # Versioned signed APK & GitHub Release automation
+│   │   └── security.yml        # Hygiene scan, dependency review, graph & CodeQL
 │   ├── PULL_REQUEST_TEMPLATE.md
 │   ├── dependabot.yml          # Weekly Gradle & GitHub Actions updates
 │   └── release.yml             # Release note PR categorization
@@ -103,6 +104,25 @@ See [PROTOCOL.md](PROTOCOL.md) for the interoperable local network protocol spec
 
 1. Download the latest APK from [GitHub Releases](../../releases), or build locally following [BUILDING.md](BUILDING.md).
 2. For Google AI Studio editing, GitHub Actions CI, signing secrets, and automated release publishing, see [GITHUB_WORKFLOW.md](GITHUB_WORKFLOW.md).
+
+---
+
+## GitHub Actions CI/CD Architecture
+
+This repository follows a standardized three-workflow GitHub Actions architecture under `.github/workflows/`:
+
+| Workflow | Purpose | Triggers |
+| --- | --- | --- |
+| `ci.yml` | Configuration/wrapper validation, Android Lint (`:app:lintDebug`), unit/Robolectric tests, release Kotlin compile check, and debug APK build | `pull_request` to `main`, `push` to `main` (ignores docs-only edits), `workflow_dispatch` |
+| `release.yml` | Version/tag validation, duplicate-release guard, signed release APK build, `apksigner` verification, changelog extraction, SHA-256 checksums, and GitHub Releases publishing (APK-only for now; `.aab` omitted) | `push` to `main` (auto-releases new `versionName`), version tags `v*`, `workflow_dispatch` (supports `draft`) |
+| `security.yml` | Tracked-secret/hygiene scan, PR dependency review, Gradle dependency graph submission, and CodeQL (`java-kotlin`) static analysis | `pull_request` to `main`, `push` to `main`, weekly schedule (`0 6 * * 1`), `workflow_dispatch` |
+
+### Standards & Maintenance
+- **Artifact naming:** `{app-name}-{version}-{build-variant}-{commit-sha}.{extension}` (e.g., `relay-1.0-debug-a1b2c3d.apk`, `relay-1.0-release-a1b2c3d.apk`) with `SHA256SUMS.txt`.
+- **Security:** Least-privilege `permissions`, full 40-character commit SHA pinning on all third-party actions, `persist-credentials: false` on checkouts, and ephemeral cleanup of decoded signing/config files.
+- **Caching & performance:** Read-only Gradle cache on PRs/non-`main` branches, single-daemon lint/test/build execution in `ci.yml`, concurrency cancellation on CI/Security, and non-cancelling concurrency on Release.
+- **Dependency & action updates:** Automated weekly by `.github/dependabot.yml` (Gradle + GitHub Actions); update SHA-pinned actions via Dependabot PRs.
+- **Required secrets (releases):** `ANDROID_KEYSTORE_BASE64`, `ANDROID_STORE_PASSWORD`, `ANDROID_KEY_PASSWORD` (optional: `ANDROID_KEY_ALIAS=upload`, `GOOGLE_SERVICES_JSON_BASE64`).
 
 ---
 

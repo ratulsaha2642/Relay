@@ -1,4 +1,4 @@
-name: Android Release
+name: Release
 
 on:
   push:
@@ -13,18 +13,24 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Optional existing Git tag to build and release (leave blank to auto-detect from app/build.gradle.kts)'
+        description: 'Optional existing Git tag to release (leave blank to auto-detect from app/build.gradle.kts)'
         required: false
         type: string
+      draft:
+        description: 'Publish as a draft release'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: android-release-${{ github.event.inputs.release_tag || github.ref_name }}
+  group: release-${{ github.event.inputs.release_tag || github.ref_name }}
   cancel-in-progress: false
 
 env:
+  APP_SLUG: 'relay'
   JAVA_VERSION: '21'
   COMPILE_SDK_PACKAGE: 'platforms;android-37.0'
   BUILD_TOOLS_PACKAGE: 'build-tools;37.0.0'
@@ -32,21 +38,49 @@ env:
 
 jobs:
   check-release:
-    name: Check If Release Should Run
+    name: Validate Version & Tag
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     outputs:
       should_release: ${{ steps.check.outputs.should_release }}
       tag: ${{ steps.check.outputs.tag }}
       checkout_ref: ${{ steps.check.outputs.checkout_ref }}
+      gradle_version: ${{ steps.gradle_meta.outputs.version }}
+      has_wrapper_jar: ${{ steps.gradle_meta.outputs.has_jar }}
+      gradle_cmd: ${{ steps.gradle_meta.outputs.cmd }}
+
     steps:
-      - name: Check out metadata commit
-        uses: actions/checkout@v4
+      - name: Check out target metadata commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag != '' && format('refs/tags/{0}', github.event.inputs.release_tag) || github.ref }}
+          persist-credentials: false
 
-      - name: Resolve target release tag and skip if already published
+      - name: Check Gradle Wrapper jar and read pinned version
+        id: gradle_meta
+        run: |
+          set -euo pipefail
+          VERSION=$(grep -oE 'gradle-[0-9]+\.[0-9]+(\.[0-9]+)?' gradle/wrapper/gradle-wrapper.properties | head -n1 | sed 's/^gradle-//')
+          if [ -z "${VERSION}" ]; then
+            echo "::error::Could not determine Gradle version from gradle/wrapper/gradle-wrapper.properties"
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          if [ -f gradle/wrapper/gradle-wrapper.jar ]; then
+            echo "has_jar=true" >> "$GITHUB_OUTPUT"
+            echo "cmd=./gradlew" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_jar=false" >> "$GITHUB_OUTPUT"
+            echo "cmd=gradle" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Validate Gradle Wrapper checksum
+        if: steps.gradle_meta.outputs.has_jar == 'true'
+        uses: gradle/actions/wrapper-validation@017a9effdb900e5b5b2fddfb590a105619dca3c3 # v4.4.2
+
+      - name: Resolve release tag and check for duplicates
         id: check
         env:
           GH_TOKEN: ${{ github.token }}
@@ -87,10 +121,10 @@ jobs:
           if gh release view "${TAG}" --repo "${{ github.repository }}" > /dev/null 2>&1 || \
              { [ "${ALT_TAG}" != "${TAG}" ] && [ "${REF_TYPE}" != "tag" ] && gh release view "${ALT_TAG}" --repo "${{ github.repository }}" > /dev/null 2>&1; }; then
             if [ "${REF_TYPE}" = "tag" ]; then
-              echo "::error::GitHub Release '${TAG}' already exists. Refusing to overwrite."
+              echo "::error::GitHub Release '${TAG}' already exists. Refusing to overwrite existing release history."
               exit 1
             fi
-            echo "Release for version '${VERSION_NAME}' already published; skipping auto-release."
+            echo "Release for version '${VERSION_NAME}' already exists; skipping auto-release."
             echo "should_release=false" >> "$GITHUB_OUTPUT"
           else
             echo "Proceeding with release '${TAG}' (ref: ${CHECKOUT_REF})."
@@ -100,7 +134,7 @@ jobs:
           fi
 
   build-and-verify:
-    name: Build, Sign & Verify Release APK
+    name: Build, Sign & Verify Release
     needs: check-release
     if: needs.check-release.outputs.should_release == 'true'
     runs-on: ubuntu-latest
@@ -108,40 +142,34 @@ jobs:
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       commit_sha: ${{ steps.meta.outputs.commit_sha }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
       version_name: ${{ steps.meta.outputs.version_name }}
       version_code: ${{ steps.meta.outputs.version_code }}
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
       apk_filename: ${{ steps.package.outputs.apk_filename }}
 
     steps:
-      - name: Determine release tag
-        id: resolve
-        run: |
-          set -euo pipefail
-          echo "tag=${{ needs.check-release.outputs.tag }}" >> "$GITHUB_OUTPUT"
-
       - name: Check out target release commit
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: ${{ needs.check-release.outputs.checkout_ref }}
+          persist-credentials: false
 
       - name: Validate tag against app version and detect prerelease
         id: meta
         run: |
           set -euo pipefail
-          TAG="${{ steps.resolve.outputs.tag }}"
+          TAG="${{ needs.check-release.outputs.tag }}"
           TAG_VER="${TAG#v}"
           TAG_BASE="${TAG_VER%%-*}"
 
           VERSION_NAME=$(grep -oE 'versionName\s*=\s*"[^"]+"' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)"/\1/')
           VERSION_CODE=$(grep -oE 'versionCode\s*=\s*[0-9]+' app/build.gradle.kts | head -n1 | grep -oE '[0-9]+')
-
           if [ -z "${VERSION_NAME}" ] || [ -z "${VERSION_CODE}" ]; then
             echo "::error::Could not read versionName/versionCode from app/build.gradle.kts."
             exit 1
           fi
 
-          # Normalize two-part version (e.g. 1.0 -> 1.0.0) when comparing against three-part SemVer tags.
           APP_NORM="${VERSION_NAME}"
           if [[ "${APP_NORM}" =~ ^[0-9]+\.[0-9]+$ ]]; then
             APP_NORM="${APP_NORM}.0"
@@ -161,12 +189,16 @@ jobs:
             IS_PRERELEASE="true"
           fi
 
+          COMMIT_SHA=$(git rev-parse HEAD)
+          SHORT_SHA="${COMMIT_SHA::7}"
+
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "commit_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "commit_sha=${COMMIT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
           echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
           echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
           echo "is_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
-          echo "Verified ${TAG} matches versionName=${VERSION_NAME} (code=${VERSION_CODE}, prerelease=${IS_PRERELEASE})"
+          echo "Verified ${TAG} matches versionName=${VERSION_NAME} (code=${VERSION_CODE}, commit=${SHORT_SHA}, prerelease=${IS_PRERELEASE})"
 
       - name: Verify required signing secrets are configured
         env:
@@ -181,43 +213,19 @@ jobs:
           [ "${HAS_STORE_PASS}" = "true" ] || MISSING+=("ANDROID_STORE_PASSWORD")
           [ "${HAS_KEY_PASS}" = "true" ] || MISSING+=("ANDROID_KEY_PASSWORD")
           if [ "${#MISSING[@]}" -gt 0 ]; then
-            echo "::error::Cannot publish an official release without production signing secrets. Missing: ${MISSING[*]}. See GITHUB_WORKFLOW.md for setup instructions."
+            echo "::error::Missing required production signing secrets: ${MISSING[*]}. See GITHUB_WORKFLOW.md."
             exit 1
           fi
           if [ -n "${OPT_KEY_ALIAS}" ] && [ "${OPT_KEY_ALIAS}" != "upload" ]; then
-            echo "::error::app/build.gradle.kts signingConfigs.release uses keyAlias='upload'. Set ANDROID_KEY_ALIAS to 'upload' or update the keystore alias."
+            echo "::error::app/build.gradle.kts signingConfigs.release uses keyAlias='upload'. Set ANDROID_KEY_ALIAS='upload'."
             exit 1
           fi
 
       - name: Set up JDK ${{ env.JAVA_VERSION }}
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@3a4f6e1af504cf6a31855fa899c6aa5355ba6c12 # v4.7.0
         with:
           distribution: temurin
           java-version: ${{ env.JAVA_VERSION }}
-
-      - name: Check Gradle Wrapper jar and read pinned version
-        id: gradle_meta
-        run: |
-          set -euo pipefail
-          VERSION=$(grep -oE 'gradle-[0-9]+\.[0-9]+(\.[0-9]+)?' gradle/wrapper/gradle-wrapper.properties | head -n1 | sed 's/^gradle-//')
-          if [ -z "${VERSION}" ]; then
-            echo "::error::Could not determine Gradle version from gradle/wrapper/gradle-wrapper.properties"
-            exit 1
-          fi
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          if [ -f gradle/wrapper/gradle-wrapper.jar ]; then
-            echo "has_jar=true" >> "$GITHUB_OUTPUT"
-            echo "cmd=./gradlew" >> "$GITHUB_OUTPUT"
-            echo "Using repository Gradle Wrapper (v${VERSION})"
-          else
-            echo "has_jar=false" >> "$GITHUB_OUTPUT"
-            echo "cmd=gradle" >> "$GITHUB_OUTPUT"
-            echo "::notice::gradle/wrapper/gradle-wrapper.jar not found; using official Gradle ${VERSION} via setup-gradle."
-          fi
-
-      - name: Validate Gradle Wrapper
-        if: steps.gradle_meta.outputs.has_jar == 'true'
-        uses: gradle/actions/wrapper-validation@v4
 
       - name: Install required Android SDK packages
         run: |
@@ -235,13 +243,13 @@ jobs:
           yes | "${SDKMANAGER}" --licenses > /dev/null || true
           "${SDKMANAGER}" "${COMPILE_SDK_PACKAGE}" "${BUILD_TOOLS_PACKAGE}"
 
-      - name: Set up Gradle (with caching)
-        uses: gradle/actions/setup-gradle@v4
+      - name: Set up Gradle with dependency caching
+        uses: gradle/actions/setup-gradle@017a9effdb900e5b5b2fddfb590a105619dca3c3 # v4.4.2
         with:
-          gradle-version: ${{ steps.gradle_meta.outputs.has_jar == 'true' && 'wrapper' || steps.gradle_meta.outputs.version }}
+          gradle-version: ${{ needs.check-release.outputs.has_wrapper_jar == 'true' && 'wrapper' || needs.check-release.outputs.gradle_version }}
 
-      - name: Ensure Gradle wrapper is executable
-        if: steps.gradle_meta.outputs.has_jar == 'true'
+      - name: Ensure Gradle Wrapper is executable
+        if: needs.check-release.outputs.has_wrapper_jar == 'true'
         run: chmod +x ./gradlew
 
       - name: Decode release keystore into runner temp directory
@@ -268,24 +276,27 @@ jobs:
             echo "Decoded optional app/google-services.json from secret (tracked for cleanup)."
             echo "CLEANUP_GOOGLE_SERVICES=true" >> "$GITHUB_ENV"
           elif [ ! -f app/google-services.json ]; then
-            echo "::notice::app/google-services.json not present; building release APK in offline-capable mode (cloud sign-in disabled)."
+            echo "::notice::app/google-services.json not present; building release APK in offline-capable mode."
           fi
 
-      - name: Run unit and Robolectric tests
-        run: ${{ steps.gradle_meta.outputs.cmd }} :app:testDebugUnitTest --stacktrace
-
-      - name: Build signed release APK
+      # Builds signed APK only (.aab omitted intentionally per repository configuration; add :app:bundleRelease when needed).
+      - name: Run tests and build signed release APK
         env:
           KEYSTORE_PATH: ${{ runner.temp }}/release.jks
           STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: ${{ steps.gradle_meta.outputs.cmd }} :app:assembleRelease --stacktrace
+        run: |
+          ${{ needs.check-release.outputs.gradle_cmd }} \
+            :app:testDebugUnitTest \
+            :app:assembleRelease \
+            --stacktrace
 
-      - name: Verify APK integrity, signature, and generate SHA-256 checksum
+      - name: Verify APK signature, extract changelog & stage artifacts
         id: package
         run: |
           set -euo pipefail
-          TAG="${{ steps.meta.outputs.tag }}"
+          VER_NAME="${{ steps.meta.outputs.version_name }}"
+          SHORT_SHA="${{ steps.meta.outputs.short_sha }}"
           SRC_APK="app/build/outputs/apk/release/app-release.apk"
           APKSIGNER="${ANDROID_HOME}/build-tools/${BUILD_TOOLS_DIR}/apksigner"
 
@@ -298,7 +309,7 @@ jobs:
 
           DIST_DIR="release-dist"
           mkdir -p "${DIST_DIR}"
-          APK_NAME="Relay-${TAG}.apk"
+          APK_NAME="${APP_SLUG}-${VER_NAME}-release-${SHORT_SHA}.apk"
           cp "${SRC_APK}" "${DIST_DIR}/${APK_NAME}"
 
           (
@@ -306,14 +317,35 @@ jobs:
             sha256sum "${APK_NAME}" > SHA256SUMS.txt
           )
 
+          # Extract matching CHANGELOG.md section (or fall back to empty file if not found).
+          touch "${DIST_DIR}/changelog-excerpt.md"
+          if [ -f CHANGELOG.md ]; then
+            python3 - "${VER_NAME}" "${DIST_DIR}/changelog-excerpt.md" <<'PYEOF'
+          import re, sys
+          ver, out_path = sys.argv[1], sys.argv[2]
+          text = open("CHANGELOG.md", encoding="utf-8").read()
+          candidates = [ver]
+          if re.match(r"^\d+\.\d+\.0$", ver):
+              candidates.append(ver[:-2])
+          elif re.match(r"^\d+\.\d+$", ver):
+              candidates.append(ver + ".0")
+          for c in candidates:
+              pattern = rf"^## \[{re.escape(c)}\][^\n]*\n(.*?)(?=^## |\Z)"
+              m = re.search(pattern, text, flags=re.MULTILINE | re.DOTALL)
+              if m and m.group(1).strip():
+                  open(out_path, "w", encoding="utf-8").write(m.group(1).strip() + "\n")
+                  break
+          PYEOF
+          fi
+
           ls -lh "${DIST_DIR}"
           cat "${DIST_DIR}/SHA256SUMS.txt"
           echo "apk_filename=${APK_NAME}" >> "$GITHUB_OUTPUT"
 
-      - name: Upload verified release bundle for publishing job
-        uses: actions/upload-artifact@v4
+      - name: Upload verified release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: release-assets-${{ steps.meta.outputs.tag }}
+          name: ${{ env.APP_SLUG }}-${{ steps.meta.outputs.version_name }}-release-${{ steps.meta.outputs.short_sha }}
           path: release-dist/
           retention-days: 3
           if-no-files-found: error
@@ -330,14 +362,15 @@ jobs:
     name: Publish GitHub Release
     needs: build-and-verify
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
 
     steps:
-      - name: Download verified release assets
-        uses: actions/download-artifact@v4
+      - name: Download verified release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: release-assets-${{ needs.build-and-verify.outputs.tag }}
+          name: ${{ env.APP_SLUG }}-${{ needs.build-and-verify.outputs.version_name }}-release-${{ needs.build-and-verify.outputs.short_sha }}
           path: release-dist
 
       - name: Guard against overwriting an existing release
@@ -347,47 +380,54 @@ jobs:
         run: |
           set -euo pipefail
           if gh release view "${TAG}" --repo "${{ github.repository }}" > /dev/null 2>&1; then
-            echo "::error::GitHub Release '${TAG}' already exists. Refusing to overwrite an existing release."
+            echo "::error::GitHub Release '${TAG}' already exists. Refusing to overwrite existing release history."
             exit 1
           fi
 
-      - name: Compose release body
-        id: notes
+      - name: Compose release notes
         run: |
           set -euo pipefail
           PUB_DATE="$(date -u '+%Y-%m-%d')"
           TAG="${{ needs.build-and-verify.outputs.tag }}"
           VER_NAME="${{ needs.build-and-verify.outputs.version_name }}"
           VER_CODE="${{ needs.build-and-verify.outputs.version_code }}"
+          SHORT_SHA="${{ needs.build-and-verify.outputs.short_sha }}"
           APK_FILE="${{ needs.build-and-verify.outputs.apk_filename }}"
           TYPE_LABEL="Stable Release"
           if [ "${{ needs.build-and-verify.outputs.is_prerelease }}" = "true" ]; then
             TYPE_LABEL="Pre-release"
           fi
-          cat > release_body.md <<EOF
-          ## Relay ${TAG} (${TYPE_LABEL})
+          {
+            echo "## Relay ${TAG} (${TYPE_LABEL})"
+            echo
+            echo "- **Version Name:** \`${VER_NAME}\`"
+            echo "- **Version Code:** \`${VER_CODE}\`"
+            echo "- **Commit:** \`${SHORT_SHA}\`"
+            echo "- **Release Date:** ${PUB_DATE} (UTC)"
+            echo "- **Compatibility:** Android 7.0+ (API 24–37)"
+            if [ -s release-dist/changelog-excerpt.md ]; then
+              echo
+              echo "### Highlights"
+              echo
+              cat release-dist/changelog-excerpt.md
+            fi
+            echo
+            echo "### Installation"
+            echo "1. Download \`${APK_FILE}\` from the **Assets** section below."
+            echo "2. Optionally verify integrity:"
+            echo "   \`\`\`bash"
+            echo "   sha256sum -c SHA256SUMS.txt"
+            echo "   \`\`\`"
+            echo "3. Open the APK on your Android device and allow installation if prompted."
+            echo
+            echo "### Checksums"
+            echo "\`\`\`"
+            cat release-dist/SHA256SUMS.txt
+            echo "\`\`\`"
+          } > release_body.md
 
-          - **Version Name:** \`${VER_NAME}\`
-          - **Version Code:** \`${VER_CODE}\`
-          - **Release Date:** ${PUB_DATE} (UTC)
-          - **Compatibility:** Android 7.0+ (API 24–37)
-
-          ### Installation
-          1. Download \`${APK_FILE}\` from the **Assets** section below.
-          2. Verify the download against \`SHA256SUMS.txt\` if desired:
-             \`\`\`bash
-             sha256sum -c SHA256SUMS.txt
-             \`\`\`
-          3. Open the APK on your Android device and allow installation from your browser/files app if prompted.
-
-          ### Checksums
-          \`\`\`
-          $(cat release-dist/SHA256SUMS.txt)
-          \`\`\`
-          EOF
-
-      - name: Create GitHub Release with APK and checksums
-        uses: softprops/action-gh-release@v2
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@da05d55257de5efcbfb7b31d87e07a36ab1d0637 # v2.2.2
         with:
           tag_name: ${{ needs.build-and-verify.outputs.tag }}
           target_commitish: ${{ needs.build-and-verify.outputs.commit_sha }}
@@ -395,7 +435,7 @@ jobs:
           body_path: release_body.md
           generate_release_notes: true
           prerelease: ${{ needs.build-and-verify.outputs.is_prerelease == 'true' }}
-          draft: false
+          draft: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.draft == 'true' }}
           fail_on_unmatched_files: true
           files: |
             release-dist/${{ needs.build-and-verify.outputs.apk_filename }}

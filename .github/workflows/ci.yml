@@ -1,39 +1,50 @@
-name: Android CI
+name: CI
 
 on:
   push:
-    branches: [ main ]
+    branches:
+      - main
+    paths-ignore:
+      - '**/*.md'
+      - 'LICENSE'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/PULL_REQUEST_TEMPLATE.md'
   pull_request:
-    branches: [ main ]
+    branches:
+      - main
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: android-ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
+  APP_SLUG: 'relay'
   JAVA_VERSION: '21'
   COMPILE_SDK_PACKAGE: 'platforms;android-37.0'
   BUILD_TOOLS_PACKAGE: 'build-tools;37.0.0'
 
 jobs:
-  build-and-test:
-    name: Build, Test & Package Debug APK
+  validate:
+    name: Validate Configuration & Wrapper
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 10
+    outputs:
+      gradle_version: ${{ steps.gradle_meta.outputs.version }}
+      has_wrapper_jar: ${{ steps.gradle_meta.outputs.has_jar }}
+      gradle_cmd: ${{ steps.gradle_meta.outputs.cmd }}
+      version_name: ${{ steps.project_meta.outputs.version_name }}
+      version_code: ${{ steps.project_meta.outputs.version_code }}
+      short_sha: ${{ steps.project_meta.outputs.short_sha }}
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Set up JDK ${{ env.JAVA_VERSION }}
-        uses: actions/setup-java@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          distribution: temurin
-          java-version: ${{ env.JAVA_VERSION }}
+          persist-credentials: false
 
       - name: Check Gradle Wrapper jar and read pinned version
         id: gradle_meta
@@ -55,9 +66,46 @@ jobs:
             echo "::notice::gradle/wrapper/gradle-wrapper.jar not found; using official Gradle ${VERSION} via setup-gradle."
           fi
 
-      - name: Validate Gradle Wrapper
+      - name: Validate Gradle Wrapper checksum
         if: steps.gradle_meta.outputs.has_jar == 'true'
-        uses: gradle/actions/wrapper-validation@v4
+        uses: gradle/actions/wrapper-validation@017a9effdb900e5b5b2fddfb590a105619dca3c3 # v4.4.2
+
+      - name: Validate project metadata and version
+        id: project_meta
+        run: |
+          set -euo pipefail
+          VERSION_NAME=$(grep -oE 'versionName\s*=\s*"[^"]+"' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)"/\1/')
+          VERSION_CODE=$(grep -oE 'versionCode\s*=\s*[0-9]+' app/build.gradle.kts | head -n1 | grep -oE '[0-9]+')
+          if [ -z "${VERSION_NAME}" ] || [ -z "${VERSION_CODE}" ]; then
+            echo "::error::Could not extract versionName or versionCode from app/build.gradle.kts"
+            exit 1
+          fi
+          if [ -f metadata.json ]; then
+            python3 -m json.tool metadata.json > /dev/null
+          fi
+          SHORT_SHA="${GITHUB_SHA::7}"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Validated ${APP_SLUG} versionName=${VERSION_NAME}, versionCode=${VERSION_CODE}, commit=${SHORT_SHA}"
+
+  build-and-test:
+    name: Lint, Test & Build Debug APK
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK ${{ env.JAVA_VERSION }}
+        uses: actions/setup-java@3a4f6e1af504cf6a31855fa899c6aa5355ba6c12 # v4.7.0
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
 
       - name: Install required Android SDK packages
         run: |
@@ -75,28 +123,15 @@ jobs:
           yes | "${SDKMANAGER}" --licenses > /dev/null || true
           "${SDKMANAGER}" "${COMPILE_SDK_PACKAGE}" "${BUILD_TOOLS_PACKAGE}"
 
-      - name: Set up Gradle (with caching)
-        uses: gradle/actions/setup-gradle@v4
+      - name: Set up Gradle with dependency caching
+        uses: gradle/actions/setup-gradle@017a9effdb900e5b5b2fddfb590a105619dca3c3 # v4.4.2
         with:
-          gradle-version: ${{ steps.gradle_meta.outputs.has_jar == 'true' && 'wrapper' || steps.gradle_meta.outputs.version }}
+          gradle-version: ${{ needs.validate.outputs.has_wrapper_jar == 'true' && 'wrapper' || needs.validate.outputs.gradle_version }}
+          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
 
-      - name: Ensure Gradle wrapper is executable
-        if: steps.gradle_meta.outputs.has_jar == 'true'
+      - name: Ensure Gradle Wrapper is executable
+        if: needs.validate.outputs.has_wrapper_jar == 'true'
         run: chmod +x ./gradlew
-
-      - name: Extract app version from Gradle
-        id: version
-        run: |
-          set -euo pipefail
-          VERSION_NAME=$(grep -oE 'versionName\s*=\s*"[^"]+"' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)"/\1/')
-          VERSION_CODE=$(grep -oE 'versionCode\s*=\s*[0-9]+' app/build.gradle.kts | head -n1 | grep -oE '[0-9]+')
-          if [ -z "${VERSION_NAME}" ] || [ -z "${VERSION_CODE}" ]; then
-            echo "::error::Could not extract versionName or versionCode from app/build.gradle.kts"
-            exit 1
-          fi
-          echo "name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
-          echo "code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
-          echo "Detected Relay versionName=${VERSION_NAME}, versionCode=${VERSION_CODE}"
 
       - name: Provision ephemeral debug keystore
         run: |
@@ -125,16 +160,16 @@ jobs:
             echo "::notice::app/google-services.json not present; building in offline-capable mode (cloud sign-in disabled)."
           fi
 
-      - name: Run unit and Robolectric tests
-        run: ${{ steps.gradle_meta.outputs.cmd }} :app:testDebugUnitTest --stacktrace
+      - name: Run Android Lint, unit tests, release compile check & debug build
+        run: |
+          ${{ needs.validate.outputs.gradle_cmd }} \
+            :app:lintDebug \
+            :app:testDebugUnitTest \
+            :app:compileReleaseKotlin \
+            :app:assembleDebug \
+            --stacktrace
 
-      - name: Compile release Kotlin sources (unsigned check)
-        run: ${{ steps.gradle_meta.outputs.cmd }} :app:compileReleaseKotlin --stacktrace
-
-      - name: Build debug APK
-        run: ${{ steps.gradle_meta.outputs.cmd }} :app:assembleDebug --stacktrace
-
-      - name: Verify and stage debug APK
+      - name: Stage standardized debug APK artifact
         id: apk
         run: |
           set -euo pipefail
@@ -145,34 +180,40 @@ jobs:
           fi
           OUT_DIR="ci-artifacts"
           mkdir -p "${OUT_DIR}"
-          OUT_NAME="Relay-debug-v${{ steps.version.outputs.name }}.apk"
+          OUT_NAME="${APP_SLUG}-${{ needs.validate.outputs.version_name }}-debug-${{ needs.validate.outputs.short_sha }}.apk"
           cp "${SRC_APK}" "${OUT_DIR}/${OUT_NAME}"
-          sha256sum "${OUT_DIR}/${OUT_NAME}" > "${OUT_DIR}/SHA256SUMS-debug.txt"
+          (
+            cd "${OUT_DIR}"
+            sha256sum "${OUT_NAME}" > SHA256SUMS.txt
+          )
           ls -lh "${OUT_DIR}"
+          cat "${OUT_DIR}/SHA256SUMS.txt"
           echo "filename=${OUT_NAME}" >> "$GITHUB_OUTPUT"
 
       - name: Upload debug APK artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: Relay-debug-v${{ steps.version.outputs.name }}-code${{ steps.version.outputs.code }}
+          name: ${{ env.APP_SLUG }}-${{ needs.validate.outputs.version_name }}-debug-${{ needs.validate.outputs.short_sha }}
           path: |
             ci-artifacts/${{ steps.apk.outputs.filename }}
-            ci-artifacts/SHA256SUMS-debug.txt
+            ci-artifacts/SHA256SUMS.txt
           retention-days: 14
           if-no-files-found: error
 
-      - name: Upload unit test reports on failure or completion
+      - name: Upload lint and unit test reports
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: unit-test-reports-${{ github.run_id }}
+          name: ${{ env.APP_SLUG }}-${{ needs.validate.outputs.version_name }}-reports-${{ needs.validate.outputs.short_sha }}
           path: |
+            app/build/reports/lint-results-debug.html
+            app/build/reports/lint-results-debug.xml
             app/build/reports/tests/
             app/build/test-results/
           retention-days: 7
           if-no-files-found: ignore
 
-      - name: Remove ephemeral debug keystore and decoded config
+      - name: Clean up ephemeral keystore and decoded config
         if: always()
         run: |
           rm -f debug.keystore

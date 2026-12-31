@@ -1,0 +1,175 @@
+name: Security
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  JAVA_VERSION: '21'
+  COMPILE_SDK_PACKAGE: 'platforms;android-37.0'
+  BUILD_TOOLS_PACKAGE: 'build-tools;37.0.0'
+
+jobs:
+  secret-hygiene:
+    name: Secret & Hygiene Scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Verify no prohibited secrets or signing files are committed
+        run: |
+          set -euo pipefail
+          FAILED=0
+
+          PROHIBITED_FILES=$(git ls-files | grep -E '(\.(jks|keystore|p12|pfx|bks|pem|key)$|(^|/)debug\.keystore\.base64$|(^|/)\.env($|\.)|(^|/)local\.properties$|(^|/)service-account.*\.json$|(^|/)firebase-debug\.log$|(^|/)firestore-debug\.log$)' | grep -vE '(^|/)\.env\.example$' || true)
+          if [ -n "${PROHIBITED_FILES}" ]; then
+            echo "::error::Prohibited sensitive or local-only files are tracked in Git:"
+            echo "${PROHIBITED_FILES}"
+            FAILED=1
+          fi
+
+          PRIVATE_KEYS=$(git grep -lE 'BEGIN (RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY' -- ':!.github/workflows/security.yml' || true)
+          if [ -n "${PRIVATE_KEYS}" ]; then
+            echo "::error::Potential private key material found in tracked files:"
+            echo "${PRIVATE_KEYS}"
+            FAILED=1
+          fi
+
+          exit "${FAILED}"
+
+  dependency-review:
+    name: Dependency Review
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Review dependency changes for known vulnerabilities
+        uses: actions/dependency-review-action@3b139cfc5fae8b618d3eae3675e383bb1769c019 # v4.5.0
+        with:
+          fail-on-severity: high
+          comment-summary-in-pr: on-failure
+
+  dependency-submission:
+    name: Dependency Vulnerability Graph
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK ${{ env.JAVA_VERSION }}
+        uses: actions/setup-java@3a4f6e1af504cf6a31855fa899c6aa5355ba6c12 # v4.7.0
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Submit Gradle dependency graph for Dependabot alerts
+        uses: gradle/actions/dependency-submission@017a9effdb900e5b5b2fddfb590a105619dca3c3 # v4.4.2
+
+  codeql:
+    name: CodeQL Static Analysis
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK ${{ env.JAVA_VERSION }}
+        uses: actions/setup-java@3a4f6e1af504cf6a31855fa899c6aa5355ba6c12 # v4.7.0
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Determine Gradle command and pinned version
+        id: gradle_meta
+        run: |
+          set -euo pipefail
+          VERSION=$(grep -oE 'gradle-[0-9]+\.[0-9]+(\.[0-9]+)?' gradle/wrapper/gradle-wrapper.properties | head -n1 | sed 's/^gradle-//')
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          if [ -f gradle/wrapper/gradle-wrapper.jar ]; then
+            echo "has_jar=true" >> "$GITHUB_OUTPUT"
+            echo "cmd=./gradlew" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_jar=false" >> "$GITHUB_OUTPUT"
+            echo "cmd=gradle" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install required Android SDK packages
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "${SDK_ROOT}/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "${SDK_ROOT}/platform-tools" >> "$GITHUB_PATH"
+          yes | "${SDKMANAGER}" --licenses > /dev/null || true
+          "${SDKMANAGER}" "${COMPILE_SDK_PACKAGE}" "${BUILD_TOOLS_PACKAGE}"
+
+      - name: Set up Gradle with dependency caching
+        uses: gradle/actions/setup-gradle@017a9effdb900e5b5b2fddfb590a105619dca3c3 # v4.4.2
+        with:
+          gradle-version: ${{ steps.gradle_meta.outputs.has_jar == 'true' && 'wrapper' || steps.gradle_meta.outputs.version }}
+          cache-read-only: true
+
+      - name: Ensure Gradle Wrapper is executable
+        if: steps.gradle_meta.outputs.has_jar == 'true'
+        run: chmod +x ./gradlew
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@b56ba49b26e50535fa1e7f7db0f4f7b4bf65d80d # v3.28.10
+        with:
+          languages: java-kotlin
+          build-mode: manual
+
+      - name: Compile Android sources for CodeQL analysis
+        run: ${{ steps.gradle_meta.outputs.cmd }} :app:compileDebugKotlin --no-daemon
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@b56ba49b26e50535fa1e7f7db0f4f7b4bf65d80d # v3.28.10
+        with:
+          category: '/language:java-kotlin'
