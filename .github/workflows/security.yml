@@ -99,8 +99,44 @@ jobs:
           distribution: temurin
           java-version: ${{ env.JAVA_VERSION }}
 
+      - name: Determine Gradle command and pinned version
+        id: gradle_meta
+        run: |
+          set -euo pipefail
+          VERSION=$(grep -oE 'gradle-[0-9]+\.[0-9]+(\.[0-9]+)?' gradle/wrapper/gradle-wrapper.properties | head -n1 | sed 's/^gradle-//')
+          if [ -z "${VERSION}" ]; then
+            echo "::error::Could not determine Gradle version from gradle/wrapper/gradle-wrapper.properties"
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          if [ -f gradlew ] && [ -f gradle/wrapper/gradle-wrapper.jar ]; then
+            echo "has_jar=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_jar=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Gradle Wrapper not found; using official Gradle ${VERSION} for dependency submission."
+          fi
+
+      - name: Install required Android SDK packages
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "${SDK_ROOT}/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "${SDK_ROOT}/platform-tools" >> "$GITHUB_PATH"
+          yes | "${SDKMANAGER}" --licenses > /dev/null || true
+          "${SDKMANAGER}" "${COMPILE_SDK_PACKAGE}" "${BUILD_TOOLS_PACKAGE}"
+
+      - name: Ensure Gradle Wrapper is executable
+        if: steps.gradle_meta.outputs.has_jar == 'true'
+        run: chmod +x ./gradlew
+
       - name: Submit Gradle dependency graph for Dependabot alerts
         uses: gradle/actions/dependency-submission@017a9effdb900e5b5b2fddfb590a105619dca3c3 # v4.4.2
+        with:
+          gradle-version: ${{ steps.gradle_meta.outputs.has_jar == 'true' && 'wrapper' || steps.gradle_meta.outputs.version }}
+          cache-read-only: true
 
   codeql:
     name: CodeQL Static Analysis
@@ -130,7 +166,7 @@ jobs:
           set -euo pipefail
           VERSION=$(grep -oE 'gradle-[0-9]+\.[0-9]+(\.[0-9]+)?' gradle/wrapper/gradle-wrapper.properties | head -n1 | sed 's/^gradle-//')
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          if [ -f gradle/wrapper/gradle-wrapper.jar ]; then
+          if [ -f gradlew ] && [ -f gradle/wrapper/gradle-wrapper.jar ]; then
             echo "has_jar=true" >> "$GITHUB_OUTPUT"
             echo "cmd=./gradlew" >> "$GITHUB_OUTPUT"
           else
