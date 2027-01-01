@@ -203,7 +203,17 @@ jobs:
           build-mode: manual
 
       - name: Compile Android sources for CodeQL analysis
-        run: ${{ steps.gradle_meta.outputs.cmd }} :app:compileDebugKotlin --no-daemon
+        run: |
+          ${{ steps.gradle_meta.outputs.cmd }} \
+            :app:compileDebugKotlin \
+            :app:compileDebugJavaWithJavac \
+            --no-daemon \
+            --no-build-cache \
+            --no-configuration-cache \
+            --rerun-tasks \
+            -Dorg.gradle.caching=false \
+            -Dorg.gradle.workers.max=1 \
+            -Dkotlin.compiler.execution.strategy=in-process
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@b56ba49b26e50535fa1e7f7db0f4f7b4bf65d80d # v3.28.10
